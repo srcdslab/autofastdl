@@ -647,6 +647,20 @@ class TestStartupScanOfBusyFiles:
         timers[0].function(*timers[0].args)
         assert [name for name, _ in drain(jobs)] == ["CheckFileAdd"]
 
+    def test_deferred_check_of_a_file_gone_since_is_dropped(
+        self, config: Dict[str, Any], jobs: queue.Queue, tmp_path: Any
+    ) -> None:
+        # Uploaded on close and deleted by after_upload before the check ran.
+        app.AsyncFunc.CheckFileAdd(
+            FakeFTP(),
+            (
+                str(tmp_path / "gone.dem"),
+                str(tmp_path),
+                "/fastdl/css/demos/gone.dem.bz2",
+            ),
+        )
+        assert jobs.empty()
+
     def test_quiet_file_is_uploaded(
         self, config: Dict[str, Any], jobs: queue.Queue, tmp_path: Any
     ) -> None:

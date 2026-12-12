@@ -835,6 +835,11 @@ class AsyncFunc:
     def CheckFileAdd(ftp: ftplib.FTP, item: Tuple[str, str, str]) -> None:
         sourcefile, commonprefix, destfile = item
 
+        # A deferred check of a file uploaded on close and then deleted
+        # (after_upload), or removed meanwhile: nothing left to do.
+        if not os.path.isfile(sourcefile):
+            return
+
         # Found by the startup scan while still being written (a demo being
         # recorded when the container restarts): uploading it now would send
         # a truncated file, and after_upload would delete the recording.
