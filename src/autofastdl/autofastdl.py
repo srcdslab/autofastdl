@@ -902,15 +902,32 @@ class AsyncFunc:
             pass
 
     @staticmethod
-    def Move(ftp: ftplib.FTP, item: Tuple[str, str]) -> None:
-        sourcepath, destpath = item
+    def Move(ftp: ftplib.FTP, item: Tuple[str, ...]) -> None:
+        sourcepath, destpath = item[:2]
+        # For a file: the renamed local file and its log prefix, so a file
+        # renamed before its upload ran can still be uploaded.
+        localfile = item[2] if len(item) > 2 else None
+        commonprefix = item[3] if len(item) > 3 else ""
 
         # Check whether directory tree exists at destination, create it if necessary
         directory = os.path.dirname(destpath)
         if not FTPHelper.dir_exists(ftp, directory):
             FTPHelper.makedirs(ftp, directory)
 
-        ftp.rename(sourcepath, destpath)
+        try:
+            ftp.rename(sourcepath, destpath)
+        except ftplib.error_perm as e:
+            # 550: the old name was never uploaded (a map copied in as
+            # "copy.bsp" and renamed at once). Renaming it failed and the file
+            # was never uploaded under its new name either.
+            if localfile is None or not e.args[0].startswith("550"):
+                raise
+            logger.info(
+                f"Remote file {os.path.relpath(sourcepath, commonprefix_ftp)} "
+                "does not exist, uploading the renamed file instead"
+            )
+            jobs.put((AsyncFunc.Compress, localfile, destpath, commonprefix))
+            return
 
         logger.info(
             "Remote file moved {0} -> {1}".format(
@@ -1073,7 +1090,15 @@ class EventHandler(FileSystemEventHandler):
                 jobs.put((AsyncFunc.Delete, sourcepath + ".bz2", False))
                 return
 
-            jobs.put((AsyncFunc.Move, sourcepath + ".bz2", destpath + ".bz2"))
+            jobs.put(
+                (
+                    AsyncFunc.Move,
+                    sourcepath + ".bz2",
+                    destpath + ".bz2",
+                    dest_path,
+                    self.LogPrefix,
+                )
+            )
         self.Reconcile()
 
 
