@@ -1243,15 +1243,16 @@ def main() -> None:
     global reconciler
     reconciler = Reconciler()
 
-    # Create initial jobs
     observer = Observer()
     DirectoryHandlers = []
     for source in config["sources"]:
-        handler = DirectoryHandler(source, config["ftp_path"], observer)
-        DirectoryHandlers.append(handler)
-        handler.Do(ftp)
+        DirectoryHandlers.append(DirectoryHandler(source, config["ftp_path"], observer))
 
-    ftp.quit()
+    # Watch before the initial scan, not after it: watchdog only sees changes
+    # made once the observer runs, and the scan lists every remote folder, so
+    # it takes minutes on a large tree. A file added meanwhile in a folder the
+    # scan had already passed was never uploaded, until the next restart.
+    observer.start()
 
     # Start worker threads
     for _i in range(config["threads"]):
@@ -1262,8 +1263,13 @@ def main() -> None:
     # Coalesces reconciliation passes instead of one per filesystem event
     reconciler.start()
 
-    # filesystem event loop
-    observer.start()
+    # Create initial jobs
+    for handler in DirectoryHandlers:
+        handler.Do(ftp)
+
+    ftp.quit()
+    logger.info("Initial scan done, watching for changes")
+
     interrupted = False
     try:
         # fatal_error is set by a worker that exhausted its FTP retry budget.
