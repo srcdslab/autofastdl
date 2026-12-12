@@ -102,6 +102,48 @@ class TestEnsureConnection:
         dead.noop_failures = 1
         assert app.FTPHelper.EnsureConnection(dead) is replacement
 
+    def test_idle_timeout_reconnects_at_once_and_quietly(
+        self,
+        config: Dict[str, Any],
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """
+        Every idle close by the server ("421 Idle timeout") cost a 10-second
+        sleep and two log lines before the next job could run.
+        """
+        slept: list = []
+        monkeypatch.setattr(app, "sleep", slept.append)
+        replacement = FakeFTP()
+        monkeypatch.setattr(
+            app.FTPHelper, "GetConnection", staticmethod(lambda: replacement)
+        )
+        idle = FakeFTP()
+        idle.noop_failures = 1
+        assert app.FTPHelper.EnsureConnection(idle) is replacement
+        assert slept == []
+        assert "Failed sending a NOOP command" not in caplog.text
+
+    def test_backoff_resumes_when_reconnecting_fails(
+        self, config: Dict[str, Any], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        slept: list = []
+        monkeypatch.setattr(app, "sleep", slept.append)
+        attempts = iter([OSError("down"), None])
+        replacement = FakeFTP()
+
+        def connect() -> FakeFTP:
+            error = next(attempts)
+            if error:
+                raise error
+            return replacement
+
+        monkeypatch.setattr(app.FTPHelper, "GetConnection", staticmethod(connect))
+        dead = FakeFTP()
+        dead.noop_failures = 999
+        assert app.FTPHelper.EnsureConnection(dead) is replacement
+        assert slept == [10]
+
     def test_closed_connection_is_replaced_without_waiting(
         self, config: Dict[str, Any], monkeypatch: pytest.MonkeyPatch
     ) -> None:
