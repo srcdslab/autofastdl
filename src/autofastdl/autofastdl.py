@@ -826,9 +826,11 @@ class AsyncFunc:
         failed_attempts = int(item[3]) if len(item) > 3 else 0
         relative_source = os.path.relpath(sourcefile, commonprefix)
 
-        # The file may have been removed or replaced while a retry was waiting.
-        if failed_attempts and not os.path.isfile(sourcefile):
-            logger.info(f"Local file {relative_source} is gone, retry dropped")
+        # The file may have been renamed or removed since its event (or while a
+        # retry was waiting). The delete or move event that follows handles the
+        # remote side, so this is not an error.
+        if not os.path.isfile(sourcefile):
+            logger.info(f"Local file {relative_source} is gone, upload dropped")
             return
 
         # Check whether directory tree exists at destination, create it if necessary
@@ -844,9 +846,13 @@ class AsyncFunc:
         with tempfile.TemporaryDirectory(prefix="fastDL_sync_") as folder:
             localtemp = os.path.join(folder, os.path.basename(destfile))
 
-            with open(sourcefile, "rb") as infile:
-                with bz2.BZ2File(localtemp, "wb", compresslevel=9) as outfile:
-                    shutil.copyfileobj(infile, outfile, 64 * 1024)
+            try:
+                with open(sourcefile, "rb") as infile:
+                    with bz2.BZ2File(localtemp, "wb", compresslevel=9) as outfile:
+                        shutil.copyfileobj(infile, outfile, 64 * 1024)
+            except FileNotFoundError:
+                logger.info(f"Local file {relative_source} is gone, upload dropped")
+                return
 
             try:
                 with open(localtemp, "rb") as temp:

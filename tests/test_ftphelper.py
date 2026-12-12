@@ -489,6 +489,58 @@ class TestUploadRetry:
         assert jobs.empty()
 
 
+class TestVanishedSource:
+    """
+    A file renamed or removed between its event and its compression raised
+    FileNotFoundError out of Compress, and the worker logged a full traceback.
+    """
+
+    def test_missing_source_is_skipped_quietly(
+        self,
+        config: Dict[str, Any],
+        tmp_path: Any,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        monkeypatch.setattr(app, "commonprefix_ftp", "/fastdl", raising=False)
+        ftp = FakeFTP({"/fastdl/css/maps": []})
+        app.AsyncFunc.Compress(
+            ftp,
+            (
+                str(tmp_path / "copy.bsp"),
+                "/fastdl/css/maps/copy.bsp.bz2",
+                str(tmp_path),
+            ),
+        )
+        assert ftp.stored == []
+        assert "copy.bsp is gone, upload dropped" in caplog.text
+
+    def test_source_removed_while_compressing_is_skipped(
+        self,
+        config: Dict[str, Any],
+        tmp_path: Any,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        monkeypatch.setattr(app, "commonprefix_ftp", "/fastdl", raising=False)
+        source = tmp_path / "a.bsp"
+        source.write_bytes(b"map data")
+        real_open = open
+
+        def vanish(path: Any, *args: Any, **kwargs: Any) -> Any:
+            if str(path) == str(source):
+                raise FileNotFoundError(path)
+            return real_open(path, *args, **kwargs)
+
+        monkeypatch.setattr("builtins.open", vanish)
+        ftp = FakeFTP({"/fastdl/css/maps": []})
+        app.AsyncFunc.Compress(
+            ftp, (str(source), "/fastdl/css/maps/a.bsp.bz2", str(tmp_path))
+        )
+        assert ftp.stored == []
+        assert "a.bsp is gone, upload dropped" in caplog.text
+
+
 class TestMakedirs:
     def test_creates_the_base_folder_of_ftp_path(
         self, config: Dict[str, Any], monkeypatch: pytest.MonkeyPatch
