@@ -826,9 +826,11 @@ class AsyncFunc:
         failed_attempts = int(item[3]) if len(item) > 3 else 0
         relative_source = os.path.relpath(sourcefile, commonprefix)
 
-        # The file may have been removed or replaced while a retry was waiting.
-        if failed_attempts and not os.path.isfile(sourcefile):
-            logger.info(f"Local file {relative_source} is gone, retry dropped")
+        # The file may have been renamed or removed since its event (or while a
+        # retry was waiting). The delete or move event that follows handles the
+        # remote side, so this is not an error.
+        if not os.path.isfile(sourcefile):
+            logger.info(f"Local file {relative_source} is gone, upload dropped")
             return
 
         # Check whether directory tree exists at destination, create it if necessary
@@ -844,9 +846,13 @@ class AsyncFunc:
         with tempfile.TemporaryDirectory(prefix="fastDL_sync_") as folder:
             localtemp = os.path.join(folder, os.path.basename(destfile))
 
-            with open(sourcefile, "rb") as infile:
-                with bz2.BZ2File(localtemp, "wb", compresslevel=9) as outfile:
-                    shutil.copyfileobj(infile, outfile, 64 * 1024)
+            try:
+                with open(sourcefile, "rb") as infile:
+                    with bz2.BZ2File(localtemp, "wb", compresslevel=9) as outfile:
+                        shutil.copyfileobj(infile, outfile, 64 * 1024)
+            except FileNotFoundError:
+                logger.info(f"Local file {relative_source} is gone, upload dropped")
+                return
 
             try:
                 with open(localtemp, "rb") as temp:
@@ -896,15 +902,32 @@ class AsyncFunc:
             pass
 
     @staticmethod
-    def Move(ftp: ftplib.FTP, item: Tuple[str, str]) -> None:
-        sourcepath, destpath = item
+    def Move(ftp: ftplib.FTP, item: Tuple[str, ...]) -> None:
+        sourcepath, destpath = item[:2]
+        # For a file: the renamed local file and its log prefix, so a file
+        # renamed before its upload ran can still be uploaded.
+        localfile = item[2] if len(item) > 2 else None
+        commonprefix = item[3] if len(item) > 3 else ""
 
         # Check whether directory tree exists at destination, create it if necessary
         directory = os.path.dirname(destpath)
         if not FTPHelper.dir_exists(ftp, directory):
             FTPHelper.makedirs(ftp, directory)
 
-        ftp.rename(sourcepath, destpath)
+        try:
+            ftp.rename(sourcepath, destpath)
+        except ftplib.error_perm as e:
+            # 550: the old name was never uploaded (a map copied in as
+            # "copy.bsp" and renamed at once). Renaming it failed and the file
+            # was never uploaded under its new name either.
+            if localfile is None or not e.args[0].startswith("550"):
+                raise
+            logger.info(
+                f"Remote file {os.path.relpath(sourcepath, commonprefix_ftp)} "
+                "does not exist, uploading the renamed file instead"
+            )
+            jobs.put((AsyncFunc.Compress, localfile, destpath, commonprefix))
+            return
 
         logger.info(
             "Remote file moved {0} -> {1}".format(
@@ -1067,7 +1090,15 @@ class EventHandler(FileSystemEventHandler):
                 jobs.put((AsyncFunc.Delete, sourcepath + ".bz2", False))
                 return
 
-            jobs.put((AsyncFunc.Move, sourcepath + ".bz2", destpath + ".bz2"))
+            jobs.put(
+                (
+                    AsyncFunc.Move,
+                    sourcepath + ".bz2",
+                    destpath + ".bz2",
+                    dest_path,
+                    self.LogPrefix,
+                )
+            )
         self.Reconcile()
 
 

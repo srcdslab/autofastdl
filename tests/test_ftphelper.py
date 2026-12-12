@@ -489,6 +489,124 @@ class TestUploadRetry:
         assert jobs.empty()
 
 
+class TestVanishedSource:
+    """
+    A file renamed or removed between its event and its compression raised
+    FileNotFoundError out of Compress, and the worker logged a full traceback.
+    """
+
+    def test_missing_source_is_skipped_quietly(
+        self,
+        config: Dict[str, Any],
+        tmp_path: Any,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        monkeypatch.setattr(app, "commonprefix_ftp", "/fastdl", raising=False)
+        ftp = FakeFTP({"/fastdl/css/maps": []})
+        app.AsyncFunc.Compress(
+            ftp,
+            (
+                str(tmp_path / "copy.bsp"),
+                "/fastdl/css/maps/copy.bsp.bz2",
+                str(tmp_path),
+            ),
+        )
+        assert ftp.stored == []
+        assert "copy.bsp is gone, upload dropped" in caplog.text
+
+    def test_source_removed_while_compressing_is_skipped(
+        self,
+        config: Dict[str, Any],
+        tmp_path: Any,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        monkeypatch.setattr(app, "commonprefix_ftp", "/fastdl", raising=False)
+        source = tmp_path / "a.bsp"
+        source.write_bytes(b"map data")
+        real_open = open
+
+        def vanish(path: Any, *args: Any, **kwargs: Any) -> Any:
+            if str(path) == str(source):
+                raise FileNotFoundError(path)
+            return real_open(path, *args, **kwargs)
+
+        monkeypatch.setattr("builtins.open", vanish)
+        ftp = FakeFTP({"/fastdl/css/maps": []})
+        app.AsyncFunc.Compress(
+            ftp, (str(source), "/fastdl/css/maps/a.bsp.bz2", str(tmp_path))
+        )
+        assert ftp.stored == []
+        assert "a.bsp is gone, upload dropped" in caplog.text
+
+
+class TestMove:
+    def test_renames_the_remote_archive(
+        self, config: Dict[str, Any], jobs: queue.Queue
+    ) -> None:
+        ftp = FakeFTP({"/fastdl/css/maps": []})
+        app.AsyncFunc.Move(
+            ftp,
+            (
+                "/fastdl/css/maps/a.bsp.bz2",
+                "/fastdl/css/maps/b.bsp.bz2",
+                "/srv/b.bsp",
+                "/srv",
+            ),
+        )
+        assert ftp.renamed == [
+            ("/fastdl/css/maps/a.bsp.bz2", "/fastdl/css/maps/b.bsp.bz2")
+        ]
+        assert jobs.empty()
+
+    def test_file_renamed_before_its_upload_is_uploaded(
+        self, config: Dict[str, Any], jobs: queue.Queue
+    ) -> None:
+        """
+        "ze_map copy.bsp" renamed to "ze_map.bsp" before its upload ran: the
+        remote rename failed with 550 and ze_map.bsp was never uploaded.
+        """
+
+        class NotUploaded(FakeFTP):
+            def rename(self, source: str, dest: str) -> None:
+                raise ftplib.error_perm("550 No such file or directory.")
+
+        app.AsyncFunc.Move(
+            NotUploaded({"/fastdl/css/maps": []}),
+            (
+                "/fastdl/css/maps/ze_map copy.bsp.bz2",
+                "/fastdl/css/maps/ze_map.bsp.bz2",
+                "/srv/css/maps/ze_map.bsp",
+                "/srv/css",
+            ),
+        )
+        queued = drain(jobs)
+        assert queued == [
+            (
+                "Compress",
+                (
+                    "/srv/css/maps/ze_map.bsp",
+                    "/fastdl/css/maps/ze_map.bsp.bz2",
+                    "/srv/css",
+                ),
+            )
+        ]
+
+    def test_directory_rename_errors_are_raised(
+        self, config: Dict[str, Any], jobs: queue.Queue
+    ) -> None:
+        class NotUploaded(FakeFTP):
+            def rename(self, source: str, dest: str) -> None:
+                raise ftplib.error_perm("550 No such file or directory.")
+
+        with pytest.raises(ftplib.error_perm):
+            app.AsyncFunc.Move(
+                NotUploaded({"/fastdl/css": []}),
+                ("/fastdl/css/old", "/fastdl/css/new"),
+            )
+
+
 class TestMakedirs:
     def test_creates_the_base_folder_of_ftp_path(
         self, config: Dict[str, Any], monkeypatch: pytest.MonkeyPatch
