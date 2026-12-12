@@ -417,11 +417,17 @@ class FTPHelper:
                 ftp.voidcmd("NOOP")
                 return ftp
             except Exception as e:
-                logger.warning("Failed sending a NOOP command ({0})".format(e))
-                logger.info(
-                    f"Trying to reconnect in {sleep_seconds} seconds [{retry}/{retry_max}]",
-                )
-                sleep(sleep_seconds)
+                if retry == 1:
+                    # Usually the server closing an idle control connection
+                    # ("421 Idle timeout"): routine, so reconnect at once and
+                    # keep the backoff and the warning for real outages.
+                    logger.debug(f"Connection lost ({e}), reconnecting")
+                else:
+                    logger.warning("Failed sending a NOOP command ({0})".format(e))
+                    logger.info(
+                        f"Trying to reconnect in {sleep_seconds} seconds [{retry}/{retry_max}]",
+                    )
+                    sleep(sleep_seconds)
                 try:
                     ftp = FTPHelper.GetConnection()
                 except Exception as reconnect_error:
