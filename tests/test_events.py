@@ -199,3 +199,68 @@ class TestTracking:
         # Previously excluded too, because the match was an unanchored substring.
         assert handler.IsTracked(f"{SOURCE}/workshop_backup/a.bsp")
         assert handler.IsTracked(f"{SOURCE}/de_workshop/a.bsp")
+
+
+class TestStartup:
+    """
+    The observer was started only after the initial scan, which lists every
+    remote folder and takes minutes on a large tree. watchdog does not report
+    changes made before it runs, so a file added during the scan was never
+    uploaded until the next restart.
+    """
+
+    def test_observer_runs_before_the_initial_scan(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+    ) -> None:
+        import json
+
+        from conftest import FakeFTP
+
+        config_file = tmp_path / "config.json"
+        config_file.write_text(
+            json.dumps(
+                {
+                    "extensions": ["bsp"],
+                    "sources": [str(tmp_path)],
+                    "ftp_host": "127.0.0.1",
+                    "ftp_path": "/fastdl/css",
+                    "ftp_user": "user",
+                    "ftp_password": "pass",
+                    "threads": 1,
+                }
+            )
+        )
+        calls: list = []
+
+        class FakeObserver:
+            def schedule(self, handler: Any, path: str, recursive: bool) -> object:
+                return object()
+
+            def start(self) -> None:
+                calls.append("observer.start")
+
+            def stop(self) -> None:
+                pass
+
+            def join(self) -> None:
+                pass
+
+        def scan(self: Any, ftp: Any) -> None:
+            calls.append("scan")
+            app.fatal_error.set()  # end main() once the scan is done
+
+        monkeypatch.setattr(app, "Observer", FakeObserver)
+        monkeypatch.setattr(app.DirectoryHandler, "Do", scan)
+        monkeypatch.setattr(app.FTPHelper, "GetConnection", staticmethod(FakeFTP))
+        monkeypatch.setattr(app.FTPHelper, "Worker", staticmethod(lambda: None))
+        monkeypatch.setattr(
+            app.sys, "argv", ["autofastdl", "--config", str(config_file)]
+        )
+        monkeypatch.setattr(app, "setup_logging", lambda debug, docker: None)
+        try:
+            with pytest.raises(SystemExit):
+                app.main()
+        finally:
+            app.fatal_error.clear()
+
+        assert calls == ["observer.start", "scan"]
