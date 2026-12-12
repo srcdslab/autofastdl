@@ -489,6 +489,53 @@ class TestUploadRetry:
         assert jobs.empty()
 
 
+class TestMakedirs:
+    def test_creates_the_base_folder_of_ftp_path(
+        self, config: Dict[str, Any], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """
+        The first component under commonprefix_ftp was assumed to exist, so a
+        new server's /fastdl/css_new was never created and every upload to it
+        failed.
+        """
+        monkeypatch.setattr(app, "commonprefix_ftp", "/fastdl", raising=False)
+        ftp = FakeFTP()
+        app.FTPHelper.makedirs(ftp, "/fastdl/css_new/sound/quake")
+        assert ftp.made_dirs == [
+            "/fastdl",
+            "/fastdl/css_new",
+            "/fastdl/css_new/sound",
+            "/fastdl/css_new/sound/quake",
+        ]
+
+    def test_existing_folders_are_ignored(
+        self, config: Dict[str, Any], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(app, "commonprefix_ftp", "/fastdl", raising=False)
+
+        class ExistingTree(FakeFTP):
+            def mkd(self, path: str) -> None:
+                if path in ("/fastdl", "/fastdl/css"):
+                    raise ftplib.error_perm("550 Directory already exists")
+                super().mkd(path)
+
+        ftp = ExistingTree()
+        app.FTPHelper.makedirs(ftp, "/fastdl/css/maps")
+        assert ftp.made_dirs == ["/fastdl/css/maps"]
+
+    def test_other_errors_are_raised(
+        self, config: Dict[str, Any], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(app, "commonprefix_ftp", "/fastdl", raising=False)
+
+        class NoPermission(FakeFTP):
+            def mkd(self, path: str) -> None:
+                raise ftplib.error_perm("553 Permission denied")
+
+        with pytest.raises(ftplib.error_perm):
+            app.FTPHelper.makedirs(NoPermission(), "/fastdl/css/maps")
+
+
 class TestDelete:
     def test_file_uses_dele(self, config: Dict[str, Any]) -> None:
         ftp = FakeFTP()

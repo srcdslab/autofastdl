@@ -312,12 +312,13 @@ class FTPHelper:
         """
         Create a remote directory tree, ignoring components that already exist.
         """
-        create_tree = os.path.relpath(directory, commonprefix_ftp).split("/")
-        create_tree.reverse()
-        # First one will always be /cstrike or whatever...
-        create_dir = os.path.abspath(os.path.join(commonprefix_ftp, create_tree.pop()))
-        while create_tree:
-            create_dir = os.path.abspath(os.path.join(create_dir, create_tree.pop()))
+        # Every component from the root down, the base folder of ftp_path
+        # included: it used to be skipped on the assumption that it existed,
+        # so on a new server every MKD below it failed with a 550 that was
+        # taken for "already exists", and the upload failed.
+        create_dir = "/"
+        for part in split_path(os.path.abspath(directory)):
+            create_dir = os.path.join(create_dir, part)
             try:
                 ftp.mkd(create_dir)
             except ftplib.error_perm as e:
