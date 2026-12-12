@@ -8,7 +8,7 @@ import threading
 from typing import Any, Dict
 
 import pytest
-from conftest import FakeFTP, dir_line, file_line
+from conftest import FakeFTP, dir_line, drain, file_line
 
 from autofastdl import autofastdl as app
 
@@ -101,6 +101,21 @@ class TestEnsureConnection:
         dead = FakeFTP()
         dead.noop_failures = 1
         assert app.FTPHelper.EnsureConnection(dead) is replacement
+
+    def test_closed_connection_is_replaced_without_waiting(
+        self, config: Dict[str, Any], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A connection closed after a failed upload must not cost a retry delay."""
+        slept: list = []
+        monkeypatch.setattr(app, "sleep", slept.append)
+        replacement = FakeFTP()
+        monkeypatch.setattr(
+            app.FTPHelper, "GetConnection", staticmethod(lambda: replacement)
+        )
+        closed = FakeFTP()
+        closed.close()
+        assert app.FTPHelper.EnsureConnection(closed) is replacement
+        assert slept == []
 
     def test_raises_once_the_retry_budget_is_spent(
         self, config: Dict[str, Any], monkeypatch: pytest.MonkeyPatch
@@ -195,15 +210,52 @@ class TestCompress:
             def storbinary(self, command: str, handle: Any) -> None:
                 raise ftplib.error_temp("426 transfer aborted")
 
+        cleanup = FakeFTP()
+        monkeypatch.setattr(
+            app.FTPHelper, "GetConnection", staticmethod(lambda: cleanup)
+        )
+        monkeypatch.setattr(app, "schedule_upload_retry", lambda *args: True)
         ftp = FailingUpload({"/fastdl/css/maps": [file_line("a.bsp.bz2")]})
         app.AsyncFunc.Compress(
             ftp, (str(source), "/fastdl/css/maps/a.bsp.bz2", str(tmp_path))
         )
 
         # The live archive must survive, and only the partial is cleaned up.
-        assert "/fastdl/css/maps/a.bsp.bz2" not in ftp.deleted
+        deleted = ftp.deleted + cleanup.deleted
+        assert "/fastdl/css/maps/a.bsp.bz2" not in deleted
         assert ftp.renamed == []
-        assert all(".part-" in path for path in ftp.deleted)
+        assert len(cleanup.deleted) == 1 and ".part-" in cleanup.deleted[0]
+
+    def test_failed_upload_drops_the_out_of_step_connection(
+        self, config: Dict[str, Any], tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """
+        An aborted STOR leaves its "452 No space left on device" reply unread,
+        so the DELE that followed on the same connection read that reply
+        instead of its own, and so did every later command: the partial file
+        stayed on the host and the next uploads failed too.
+        """
+        monkeypatch.setattr(app, "commonprefix_ftp", "/fastdl", raising=False)
+        monkeypatch.setattr(app, "schedule_upload_retry", lambda *args: True)
+        cleanup = FakeFTP()
+        monkeypatch.setattr(
+            app.FTPHelper, "GetConnection", staticmethod(lambda: cleanup)
+        )
+        source = tmp_path / "a.bsp"
+        source.write_bytes(b"map data")
+
+        class FailingUpload(FakeFTP):
+            def storbinary(self, command: str, handle: Any) -> None:
+                raise ftplib.error_temp("452 Transfer aborted. No space left on device")
+
+        ftp = FailingUpload({"/fastdl/css/maps": []})
+        app.AsyncFunc.Compress(
+            ftp, (str(source), "/fastdl/css/maps/a.bsp.bz2", str(tmp_path))
+        )
+
+        assert ftp.closed is True
+        assert ftp.deleted == []
+        assert len(cleanup.deleted) == 1 and ".part-" in cleanup.deleted[0]
 
     def test_temporary_directory_is_cleaned_up(
         self, config: Dict[str, Any], tmp_path: Any, monkeypatch: pytest.MonkeyPatch
@@ -220,6 +272,179 @@ class TestCompress:
             ftp, (str(source), "/fastdl/css/maps/a.bsp.bz2", str(tmp_path))
         )
         assert list(staging.iterdir()) == []
+
+
+class FailingUpload(FakeFTP):
+    """An FTP host whose disk is full: every STOR is refused."""
+
+    def storbinary(self, command: str, handle: Any) -> None:
+        raise ftplib.error_temp("452 Transfer aborted. No space left on device")
+
+
+class TestUploadRetry:
+    """
+    A failed upload was logged as "(Skipping)" and never tried again, so an
+    asset stayed missing from the fastdl host until the process restarted --
+    for example every map added while the host's disk was full.
+    """
+
+    @pytest.fixture
+    def timers(self, monkeypatch: pytest.MonkeyPatch) -> list:
+        """Record retry timers instead of starting real threads."""
+        created: list = []
+
+        class RecordingTimer:
+            def __init__(
+                self, interval: float, function: Any, args: tuple = ()
+            ) -> None:
+                self.interval = interval
+                self.function = function
+                self.args = args
+                self.daemon = False
+                created.append(self)
+
+            def start(self) -> None:
+                pass
+
+        monkeypatch.setattr(app.threading, "Timer", RecordingTimer)
+        monkeypatch.setattr(
+            app.FTPHelper, "GetConnection", staticmethod(lambda: FakeFTP())
+        )
+        monkeypatch.setattr(app, "commonprefix_ftp", "/fastdl", raising=False)
+        return created
+
+    def test_failed_upload_is_retried_after_a_delay(
+        self,
+        config: Dict[str, Any],
+        jobs: queue.Queue,
+        timers: list,
+        tmp_path: Any,
+    ) -> None:
+        source = tmp_path / "a.bsp"
+        source.write_bytes(b"map data")
+        ftp = FailingUpload({"/fastdl/css/maps": []})
+
+        app.AsyncFunc.Compress(
+            ftp, (str(source), "/fastdl/css/maps/a.bsp.bz2", str(tmp_path))
+        )
+
+        assert len(timers) == 1
+        assert timers[0].interval == config["upload_retry_delay_seconds"]
+        assert timers[0].daemon is True
+        assert jobs.empty()
+
+        timers[0].function(*timers[0].args)
+        queued = drain(jobs)
+        assert [name for name, _ in queued] == ["Compress"]
+        assert queued[0][1] == (
+            str(source),
+            "/fastdl/css/maps/a.bsp.bz2",
+            str(tmp_path),
+            1,
+        )
+
+    def test_each_retry_waits_longer(
+        self, config: Dict[str, Any], jobs: queue.Queue, timers: list, tmp_path: Any
+    ) -> None:
+        source = tmp_path / "a.bsp"
+        source.write_bytes(b"map data")
+        ftp = FailingUpload({"/fastdl/css/maps": []})
+
+        app.AsyncFunc.Compress(
+            ftp, (str(source), "/fastdl/css/maps/a.bsp.bz2", str(tmp_path), 2)
+        )
+
+        assert timers[0].interval == 3 * config["upload_retry_delay_seconds"]
+
+    def test_gives_up_once_the_budget_is_spent(
+        self,
+        config: Dict[str, Any],
+        jobs: queue.Queue,
+        timers: list,
+        tmp_path: Any,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        source = tmp_path / "a.bsp"
+        source.write_bytes(b"map data")
+        ftp = FailingUpload({"/fastdl/css/maps": []})
+
+        app.AsyncFunc.Compress(
+            ftp,
+            (
+                str(source),
+                "/fastdl/css/maps/a.bsp.bz2",
+                str(tmp_path),
+                config["upload_retries"],
+            ),
+        )
+
+        assert timers == []
+        assert "Giving up on a.bsp" in caplog.text
+
+    def test_retries_can_be_disabled(
+        self, config: Dict[str, Any], jobs: queue.Queue, timers: list, tmp_path: Any
+    ) -> None:
+        config["upload_retries"] = 0
+        source = tmp_path / "a.bsp"
+        source.write_bytes(b"map data")
+        ftp = FailingUpload({"/fastdl/css/maps": []})
+
+        app.AsyncFunc.Compress(
+            ftp, (str(source), "/fastdl/css/maps/a.bsp.bz2", str(tmp_path))
+        )
+
+        assert timers == []
+
+    def test_retry_of_a_removed_file_is_dropped(
+        self, config: Dict[str, Any], jobs: queue.Queue, timers: list, tmp_path: Any
+    ) -> None:
+        ftp = FakeFTP({"/fastdl/css/maps": []})
+
+        app.AsyncFunc.Compress(
+            ftp,
+            (
+                str(tmp_path / "gone.bsp"),
+                "/fastdl/css/maps/gone.bsp.bz2",
+                str(tmp_path),
+                1,
+            ),
+        )
+
+        assert ftp.stored == []
+        assert timers == []
+
+    def test_retry_uploads_once_the_host_recovers(
+        self, config: Dict[str, Any], jobs: queue.Queue, timers: list, tmp_path: Any
+    ) -> None:
+        source = tmp_path / "a.bsp"
+        source.write_bytes(b"map data")
+        ftp = FakeFTP({"/fastdl/css/maps": []})
+
+        app.AsyncFunc.Compress(
+            ftp, (str(source), "/fastdl/css/maps/a.bsp.bz2", str(tmp_path), 1)
+        )
+
+        assert len(ftp.stored) == 1
+        assert ftp.renamed == [(ftp.stored[0], "/fastdl/css/maps/a.bsp.bz2")]
+        assert timers == []
+
+    def test_no_retry_is_queued_after_a_fatal_error(
+        self, config: Dict[str, Any], jobs: queue.Queue, timers: list, tmp_path: Any
+    ) -> None:
+        source = tmp_path / "a.bsp"
+        source.write_bytes(b"map data")
+        ftp = FailingUpload({"/fastdl/css/maps": []})
+
+        app.AsyncFunc.Compress(
+            ftp, (str(source), "/fastdl/css/maps/a.bsp.bz2", str(tmp_path))
+        )
+        app.fatal_error.set()
+        try:
+            timers[0].function(*timers[0].args)
+        finally:
+            app.fatal_error.clear()
+
+        assert jobs.empty()
 
 
 class TestDelete:

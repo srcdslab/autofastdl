@@ -34,6 +34,8 @@ def make_config(**overrides: Any) -> Dict[str, Any]:
         "reconcile_debounce_seconds": 30,
         "created_grace_seconds": 5,
         "queue_high_water": 10000,
+        "upload_retries": 5,
+        "upload_retry_delay_seconds": 300,
     }
     config.update(overrides)
     return config
@@ -98,6 +100,9 @@ class FakeFTP:
         self.cwd_calls: List[str] = []
         self.noop_failures = 0
         self.mdtm: Dict[str, str] = {}
+        self.closed = False
+        # ftplib sets sock to None once a connection is closed.
+        self.sock: Any = object()
 
     # -- connection ------------------------------------------------------
     def voidcmd(self, command: str) -> str:
@@ -113,6 +118,10 @@ class FakeFTP:
 
     def quit(self) -> None:
         pass
+
+    def close(self) -> None:
+        self.closed = True
+        self.sock = None
 
     # -- listing ---------------------------------------------------------
     def dir(self, path: str, callback: Any) -> None:

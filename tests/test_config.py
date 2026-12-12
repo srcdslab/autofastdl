@@ -89,6 +89,9 @@ class TestLoadErrors:
             ({"autoremove": {"priority": "elsewhere"}}, "priority"),
             ({"autoremove": {"local": {"days": "7"}}}, "must be an integer"),
             ({"autoremove": "yes"}, "must be an object"),
+            ({"upload_retries": -1}, "upload_retries must be >= 0"),
+            ({"upload_retries": "a few"}, "upload_retries must be an integer"),
+            ({"upload_retry_delay_seconds": 0}, "must be >= 1"),
         ],
     )
     def test_invalid_values_are_rejected(
@@ -117,6 +120,12 @@ class TestNormalisation:
         assert config["ftp_protocol"] == "ftp"
         assert config["ignore_names"] == []
         assert config["debug"] is False
+        assert config["upload_retries"] == 5
+        assert config["upload_retry_delay_seconds"] == 300
+
+    def test_upload_retries_can_be_disabled(self, tmp_path: Path) -> None:
+        config = configuration.load(write(tmp_path, upload_retries=0))
+        assert config["upload_retries"] == 0
 
     def test_ftps_is_supported(self, tmp_path: Path) -> None:
         config = configuration.load(write(tmp_path, ftp_protocol="ftps"))
