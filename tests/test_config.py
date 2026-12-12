@@ -121,6 +121,7 @@ class TestNormalisation:
         assert config["ignore_names"] == []
         assert config["debug"] is False
         assert config["upload_retries"] == 5
+        assert config["created_grace_seconds"] == 300
         assert config["upload_retry_delay_seconds"] == 300
 
     def test_upload_retries_can_be_disabled(self, tmp_path: Path) -> None:

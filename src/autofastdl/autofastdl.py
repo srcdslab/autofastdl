@@ -15,6 +15,7 @@ import tempfile
 import threading
 import traceback
 from time import monotonic, sleep
+from time import time as wall_clock
 from types import TracebackType
 from typing import Any, Dict, Generator, List, Optional, Tuple, Type
 
@@ -54,8 +55,11 @@ def log_prefix(source_directory: str) -> str:
 
 # Seconds of filesystem quiet before a full reconciliation pass is queued.
 DEFAULT_RECONCILE_DEBOUNCE = 30
-# Grace period before a created-but-never-closed file is treated as complete.
-DEFAULT_CREATED_GRACE = 5
+# How long a file must go unmodified before it is uploaded without a close
+# event (created or found at startup). A game server writes a demo in ~180 KB
+# blocks, every ~5 s with a full server and far less often with few players
+# (measured 2026-12-12), and closes it only at the end of the map.
+DEFAULT_CREATED_GRACE = 300
 # Depth beyond which new event-driven work is dropped; the reconciler will
 # pick it up on its next pass.
 DEFAULT_QUEUE_HIGH_WATER = 10000
@@ -108,6 +112,29 @@ def queue_has_headroom() -> bool:
         "the next reconciliation pass"
     )
     return False
+
+
+def seconds_since_modified(pathname: str) -> Optional[float]:
+    """Age of the file's last write, or None if it cannot be read."""
+    try:
+        return max(0.0, wall_clock() - os.path.getmtime(pathname))
+    except OSError:
+        return None
+
+
+def still_being_written(pathname: str) -> Optional[float]:
+    """
+    Seconds to wait before ``pathname`` may be treated as complete, or None.
+
+    A file with no close event yet is only known to be complete once it has
+    not been written to for ``created_grace_seconds``: a demo is written for a
+    whole map and closed only at its end.
+    """
+    grace = config_int("created_grace_seconds", DEFAULT_CREATED_GRACE)
+    age = seconds_since_modified(pathname)
+    if age is None or age >= grace:
+        return None
+    return grace - age
 
 
 def schedule_upload_retry(
@@ -807,6 +834,23 @@ class AsyncFunc:
     @staticmethod
     def CheckFileAdd(ftp: ftplib.FTP, item: Tuple[str, str, str]) -> None:
         sourcefile, commonprefix, destfile = item
+
+        # Found by the startup scan while still being written (a demo being
+        # recorded when the container restarts): uploading it now would send
+        # a truncated file, and after_upload would delete the recording.
+        wait = still_being_written(sourcefile)
+        if wait is not None:
+            logger.info(
+                f"Local file {os.path.relpath(sourcefile, commonprefix)} is still "
+                f"being written, checking again in {wait:.0f} seconds"
+            )
+            timer = threading.Timer(
+                wait, jobs.put, args=((AsyncFunc.CheckFileAdd,) + tuple(item),)
+            )
+            timer.daemon = True
+            timer.start()
+            return
+
         if AutoRemove.CheckFileLocal(sourcefile, commonprefix):
             logger.info(
                 f"Local file {os.path.relpath(sourcefile, commonprefix)} added to queue"
@@ -1011,21 +1055,33 @@ class EventHandler(FileSystemEventHandler):
         # Defer: if a close event follows (an ordinary write still in progress)
         # it cancels this and handles the upload itself. Only files that are
         # never closed -- moved in from outside the watch -- land here.
-        grace = config_int("created_grace_seconds", DEFAULT_CREATED_GRACE)
+        self.DeferCreation(
+            pathname, config_int("created_grace_seconds", DEFAULT_CREATED_GRACE)
+        )
 
+    def DeferCreation(self, pathname: str, delay: float) -> None:
         def fire() -> None:
+            # Still being written (a demo is closed only at the end of the
+            # map): uploading now would send a truncated file. Wait again.
+            wait = still_being_written(pathname)
+            if wait is not None:
+                logger.debug(f"{pathname} is still being written, waiting")
+                self.DeferCreation(pathname, wait)
+                return
             with self._pending_lock:
+                if self._pending_creations.get(pathname) is not timer:
+                    return
                 self._pending_creations.pop(pathname, None)
             logger.debug(f"No close event for {pathname}, treating as complete")
             self.QueueCompress(pathname)
             self.Reconcile()
 
-        timer = threading.Timer(grace, fire)
+        timer = threading.Timer(delay, fire)
         timer.daemon = True
         with self._pending_lock:
             existing = self._pending_creations.pop(pathname, None)
             self._pending_creations[pathname] = timer
-        if existing is not None:
+        if existing is not None and existing is not threading.current_thread():
             existing.cancel()
         timer.start()
 
