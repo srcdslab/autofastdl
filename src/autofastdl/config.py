@@ -41,6 +41,9 @@ DEFAULTS: Dict[str, Any] = {
     "reconcile_debounce_seconds": 30,
     "created_grace_seconds": 5,
     "queue_high_water": 10000,
+    # Retries of a failed upload; see schedule_upload_retry.
+    "upload_retries": 5,
+    "upload_retry_delay_seconds": 300,
 }
 
 # Environment overrides. Credentials are included so that deployments can use
@@ -155,6 +158,7 @@ def validate(config: Dict[str, Any]) -> None:
         "reconcile_debounce_seconds",
         "created_grace_seconds",
         "queue_high_water",
+        "upload_retry_delay_seconds",
     ):
         try:
             config[key] = int(config[key])
@@ -162,6 +166,18 @@ def validate(config: Dict[str, Any]) -> None:
             raise ConfigError(f"{key} must be an integer, got {config[key]!r}")
         if config[key] < 1:
             raise ConfigError(f"{key} must be >= 1, got {config[key]}")
+
+    # 0 is valid here: it turns retries off.
+    try:
+        config["upload_retries"] = int(config["upload_retries"])
+    except (TypeError, ValueError):
+        raise ConfigError(
+            f"upload_retries must be an integer, got {config['upload_retries']!r}"
+        )
+    if config["upload_retries"] < 0:
+        raise ConfigError(
+            f"upload_retries must be >= 0, got {config['upload_retries']}"
+        )
 
     autoremove = config.get("autoremove")
     if autoremove is not None:

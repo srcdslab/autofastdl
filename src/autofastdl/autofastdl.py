@@ -59,6 +59,12 @@ DEFAULT_CREATED_GRACE = 5
 # Depth beyond which new event-driven work is dropped; the reconciler will
 # pick it up on its next pass.
 DEFAULT_QUEUE_HIGH_WATER = 10000
+# A failed upload is retried this many times before it is given up on. Nothing
+# else re-uploads a file that is still missing remotely until the next restart.
+DEFAULT_UPLOAD_RETRIES = 5
+# Base delay before the first retry; each further attempt waits one more step,
+# so a full disk on the fastdl host gets time to be cleaned up.
+DEFAULT_UPLOAD_RETRY_DELAY = 300
 
 
 def path_is_ignored(pathname: str) -> bool:
@@ -102,6 +108,44 @@ def queue_has_headroom() -> bool:
         "the next reconciliation pass"
     )
     return False
+
+
+def schedule_upload_retry(
+    sourcefile: str, destfile: str, commonprefix: str, attempt: int
+) -> bool:
+    """
+    Queue another upload of ``sourcefile`` after a delay.
+
+    ``attempt`` is the number of uploads that already failed. Returns False
+    when the retry budget is spent or the file is gone, so the caller can log
+    that the upload was given up on.
+    """
+    retries = config.get("upload_retries", DEFAULT_UPLOAD_RETRIES)
+    if attempt > retries or not os.path.isfile(sourcefile):
+        return False
+
+    delay = config.get("upload_retry_delay_seconds", DEFAULT_UPLOAD_RETRY_DELAY)
+    delay *= attempt
+    logger.info(
+        f"Retrying upload of {os.path.relpath(sourcefile, commonprefix)} in "
+        f"{delay} seconds [{attempt}/{retries}]"
+    )
+
+    timer = threading.Timer(
+        delay, queue_upload_retry, args=(sourcefile, destfile, commonprefix, attempt)
+    )
+    timer.daemon = True
+    timer.start()
+    return True
+
+
+def queue_upload_retry(
+    sourcefile: str, destfile: str, commonprefix: str, attempt: int
+) -> None:
+    """Timer callback of schedule_upload_retry."""
+    if fatal_error.is_set():
+        return
+    jobs.put((AsyncFunc.Compress, sourcefile, destfile, commonprefix, attempt))
 
 
 class Reconciler:
@@ -318,6 +362,39 @@ class FTPHelper:
         return Exists
 
     @staticmethod
+    def DiscardPartialUpload(ftp: ftplib.FTP, uploadfile: str) -> None:
+        """
+        Close ``ftp`` after a failed transfer and delete the partial file.
+
+        An aborted STOR leaves its final reply (for example "452 No space left
+        on device") unread on the control channel, so every later command on
+        that connection reads the reply of the one before it: the DELE of the
+        partial file, the NOOP of EnsureConnection and the next upload all
+        failed. The partial is removed over a fresh connection instead, and the
+        closed one is replaced by EnsureConnection before the next job.
+        """
+        try:
+            ftp.close()
+        except Exception:
+            pass
+
+        try:
+            cleanup = FTPHelper.GetConnection()
+        except Exception as e:
+            logger.warning(f"Could not reconnect to remove {uploadfile}: {e}")
+            return
+
+        try:
+            cleanup.delete(uploadfile)
+        except ftplib.all_errors:
+            pass
+        finally:
+            try:
+                cleanup.quit()
+            except Exception:
+                pass
+
+    @staticmethod
     def EnsureConnection(ftp: ftplib.FTP) -> ftplib.FTP:
         """
         Return a live connection, reconnecting if the current one is dead.
@@ -326,6 +403,14 @@ class FTPHelper:
         """
         sleep_seconds = 10
         retry_max = 10
+
+        # Closed on purpose (see DiscardPartialUpload): reconnect right away
+        # instead of failing a NOOP and waiting a full retry delay.
+        if getattr(ftp, "sock", True) is None:
+            try:
+                return FTPHelper.GetConnection()
+            except Exception as reconnect_error:
+                logger.warning(f"Reconnection attempt failed: {reconnect_error}")
 
         for retry in range(1, retry_max + 1):
             try:
@@ -728,9 +813,16 @@ class AsyncFunc:
         AutoRemove.CheckAllFiles(ftp, sourcedir, destdir)
 
     @staticmethod
-    def Compress(ftp: ftplib.FTP, item: Tuple[str, str, str]) -> None:
-        sourcefile, destfile, commonprefix = item
+    def Compress(ftp: ftplib.FTP, item: Tuple[Any, ...]) -> None:
+        sourcefile, destfile, commonprefix = item[:3]
+        # Number of earlier attempts that failed; 0 for a fresh upload.
+        failed_attempts = int(item[3]) if len(item) > 3 else 0
         relative_source = os.path.relpath(sourcefile, commonprefix)
+
+        # The file may have been removed or replaced while a retry was waiting.
+        if failed_attempts and not os.path.isfile(sourcefile):
+            logger.info(f"Local file {relative_source} is gone, retry dropped")
+            return
 
         # Check whether directory tree exists at destination, create it if necessary
         directory = os.path.dirname(destfile)
@@ -764,12 +856,18 @@ class AsyncFunc:
             except Exception:
                 logger.error(f"Unexpected error:\n{str(sys.exc_info())}")
                 logger.warning(
-                    f"Local file {relative_source} failed to upload to remote (Skipping)"
+                    f"Local file {relative_source} failed to upload to remote"
                 )
-                try:
-                    ftp.delete(uploadfile)
-                except ftplib.all_errors:
-                    pass
+                FTPHelper.DiscardPartialUpload(ftp, uploadfile)
+
+                if not schedule_upload_retry(
+                    sourcefile, destfile, commonprefix, failed_attempts + 1
+                ):
+                    logger.error(
+                        f"Giving up on {relative_source} after "
+                        f"{failed_attempts + 1} attempt(s); it will be retried "
+                        "at the next start"
+                    )
 
     @staticmethod
     def Delete(ftp: ftplib.FTP, item: Tuple[str, bool]) -> None:
