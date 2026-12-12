@@ -125,7 +125,7 @@ Defaults are fine for most setups.
 | Parameter | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
 | `reconcile_debounce_seconds` | int | `30` | Quiet period before a full reconciliation pass runs. Raise it if you routinely drop large batches of files at once. |
-| `created_grace_seconds` | int | `5` | How long to wait for a write to finish before uploading a file that arrived without a close event (for example moved in from outside a watched directory). |
+| `created_grace_seconds` | int | `300` | How long a file must go unmodified before it is uploaded without a close event: a file moved in from outside a watched directory, or one found by the startup scan. It must be longer than the longest pause between two writes of a file still being written. A game server writes a demo every few seconds on a full server, and much less often with few players. |
 | `queue_high_water` | int | `10000` | Queue depth above which new events are deferred to the next reconciliation pass instead of being queued. |
 | `upload_retries` | int | `5` | How many times a failed upload is retried before it is given up on until the next start. `0` disables retries. |
 | `upload_retry_delay_seconds` | int | `300` | Delay before the first retry. Retry *n* waits *n* times this, so the defaults cover about 75 minutes, enough to free space on a full fastdl host. |

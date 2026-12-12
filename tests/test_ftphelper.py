@@ -607,6 +607,78 @@ class TestMove:
             )
 
 
+class TestStartupScanOfBusyFiles:
+    """
+    The startup scan uploaded every file missing remotely at once, including a
+    demo still being recorded, which after_upload then deleted.
+    """
+
+    def test_recently_written_file_is_checked_again_later(
+        self,
+        config: Dict[str, Any],
+        jobs: queue.Queue,
+        tmp_path: Any,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        timers: list = []
+
+        class RecordingTimer:
+            def __init__(
+                self, interval: float, function: Any, args: tuple = ()
+            ) -> None:
+                self.interval, self.function, self.args = interval, function, args
+                self.daemon = False
+                timers.append(self)
+
+            def start(self) -> None:
+                pass
+
+        monkeypatch.setattr(app.threading, "Timer", RecordingTimer)
+        config["created_grace_seconds"] = 300
+        demo = tmp_path / "auto-test.dem"
+        demo.write_bytes(b"recording")
+
+        app.AsyncFunc.CheckFileAdd(
+            FakeFTP(), (str(demo), str(tmp_path), "/fastdl/css/demos/auto-test.dem.bz2")
+        )
+
+        assert jobs.empty()
+        assert len(timers) == 1 and 299 <= timers[0].interval <= 300
+        timers[0].function(*timers[0].args)
+        assert [name for name, _ in drain(jobs)] == ["CheckFileAdd"]
+
+    def test_deferred_check_of_a_file_gone_since_is_dropped(
+        self, config: Dict[str, Any], jobs: queue.Queue, tmp_path: Any
+    ) -> None:
+        # Uploaded on close and deleted by after_upload before the check ran.
+        app.AsyncFunc.CheckFileAdd(
+            FakeFTP(),
+            (
+                str(tmp_path / "gone.dem"),
+                str(tmp_path),
+                "/fastdl/css/demos/gone.dem.bz2",
+            ),
+        )
+        assert jobs.empty()
+
+    def test_quiet_file_is_uploaded(
+        self, config: Dict[str, Any], jobs: queue.Queue, tmp_path: Any
+    ) -> None:
+        import os
+
+        config["created_grace_seconds"] = 300
+        demo = tmp_path / "auto-old.dem"
+        demo.write_bytes(b"finished")
+        old = demo.stat().st_mtime - 600
+        os.utime(demo, (old, old))
+
+        app.AsyncFunc.CheckFileAdd(
+            FakeFTP(), (str(demo), str(tmp_path), "/fastdl/css/demos/auto-old.dem.bz2")
+        )
+
+        assert [name for name, _ in drain(jobs)] == ["Compress"]
+
+
 class TestMakedirs:
     def test_creates_the_base_folder_of_ftp_path(
         self, config: Dict[str, Any], monkeypatch: pytest.MonkeyPatch

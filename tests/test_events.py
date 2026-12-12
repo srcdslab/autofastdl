@@ -116,6 +116,44 @@ class TestCreateCloseDeduplication:
             deadline -= 0.05
         assert job_names(jobs) == ["Compress"]
 
+    def test_file_still_being_written_is_not_uploaded(
+        self,
+        handler: app.EventHandler,
+        jobs: queue.Queue,
+        config: Dict[str, Any],
+        tmp_path: Any,
+    ) -> None:
+        """
+        A demo is written for a whole map and closed only at its end. It was
+        uploaded truncated once the grace period ran out, and after_upload then
+        deleted the recording.
+        """
+        import os
+        import time
+
+        config["created_grace_seconds"] = 1
+        # Tracked extensions in the test config are .bsp/.nav: a map being
+        # uploaded over SFTP behaves the same way as a demo being recorded.
+        demo = tmp_path / "being_written.bsp"
+        demo.write_bytes(b"x")
+        handler.on_created(event(str(demo)))
+
+        # Keep writing for longer than the grace period, like a recording.
+        end = time.monotonic() + 2.5
+        while time.monotonic() < end:
+            with open(demo, "ab") as f:
+                f.write(b"x")
+            os.utime(demo)
+            time.sleep(0.2)
+        assert job_names(jobs) == []
+
+        # Writes stopped: uploaded once the file has been quiet long enough.
+        deadline = time.monotonic() + 5
+        while jobs.empty() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert job_names(jobs) == ["Compress"]
+        assert not handler._pending_creations
+
     def test_close_cancels_the_pending_creation(
         self, handler: app.EventHandler
     ) -> None:

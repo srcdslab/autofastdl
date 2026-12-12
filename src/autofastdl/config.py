@@ -39,7 +39,7 @@ DEFAULTS: Dict[str, Any] = {
     "ignore_folders": [],
     # Tuning knobs for the event pipeline; see Reconciler.
     "reconcile_debounce_seconds": 30,
-    "created_grace_seconds": 5,
+    "created_grace_seconds": 300,
     "queue_high_water": 10000,
     # Retries of a failed upload; see schedule_upload_retry.
     "upload_retries": 5,
