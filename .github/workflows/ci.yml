@@ -32,9 +32,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # black/flake8/isort have all dropped 3.9, and mypy refuses a
-        # python_version below 3.10, so 3.10 is the floor we can actually test.
-        python-version: ['3.10', '3.11', '3.12']
+        # 3.10 reached end of life in 10/2026 and black 26.12.0, watchdog 7
+        # and python-dateutil 4 all require 3.11 (#63, 15/12/2026).
+        python-version: ['3.11', '3.12']
 
     steps:
       - name: Checkout repository
